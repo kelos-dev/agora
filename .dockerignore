@@ -8,3 +8,6 @@ cover.out
 *.jsonl
 
 .DS_Store
+
+*.db
+*.db-*

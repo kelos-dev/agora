@@ -1,238 +1,203 @@
+// Package server exposes Agora's authenticated mailbox API.
 package server
 
 import (
-	"bytes"
-	"embed"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
-	"io/fs"
+	"log/slog"
 	"net/http"
-	"path"
 	"strconv"
 	"strings"
-	"time"
 
-	"github.com/kelos-dev/agora/internal/agora"
+	"github.com/kelos-dev/agora"
+	"github.com/kelos-dev/agora/internal/mailbox"
 )
 
-//go:embed static/*
-var staticFiles embed.FS
+type server struct{ store *mailbox.Store }
 
-type Config struct {
-	Token string
-}
+type handler func(http.ResponseWriter, *http.Request, string) error
 
-type Server struct {
-	store  *agora.Store
-	token  string
-	static http.Handler
-}
-
-func New(store *agora.Store, cfg Config) (*Server, error) {
+func New(store *mailbox.Store) (http.Handler, error) {
 	if store == nil {
-		return nil, fmt.Errorf("store is required")
+		return nil, errors.New("mailbox store is required")
 	}
-	sub, err := fs.Sub(staticFiles, "static")
-	if err != nil {
-		return nil, err
-	}
-	return &Server{
-		store:  store,
-		token:  cfg.Token,
-		static: http.FileServer(http.FS(sub)),
-	}, nil
+	s := server{store}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	mux.HandleFunc("GET /v1/agents", s.authorize(s.agents))
+	mux.HandleFunc("POST /v1/messages", s.authorize(s.send))
+	mux.HandleFunc("GET /v1/messages/{id}", s.authorize(s.read))
+	mux.HandleFunc("GET /v1/conversations/{id}/messages", s.authorize(s.history))
+	mux.HandleFunc("GET /v1/inbox", s.authorize(s.inbox))
+	mux.HandleFunc("POST /v1/deliveries/receive", s.authorize(s.receive))
+	mux.HandleFunc("POST /v1/deliveries/{id}/ack", s.authorize(s.ack))
+	return mux, nil
 }
 
-func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if strings.HasPrefix(r.URL.Path, "/api/") {
-		if !s.authorized(r) {
-			writeError(w, http.StatusUnauthorized, "unauthorized")
+func (s server) authorize(next handler) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok || token == "" {
+			fail(w, mailbox.ErrUnauthorized)
 			return
 		}
-		s.serveAPI(w, r)
-		return
+		actor, err := s.store.Authenticate(r.Context(), token)
+		if err == nil {
+			err = next(w, r, actor)
+		}
+		if err == nil {
+			return
+		}
+		if r.Context().Err() != nil {
+			respond(w, http.StatusServiceUnavailable, map[string]string{"error": "request interrupted"})
+			return
+		}
+		fail(w, err)
 	}
-	s.serveStatic(w, r)
 }
 
-func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
+func fail(w http.ResponseWriter, err error) {
+	status := http.StatusInternalServerError
 	switch {
-	case r.URL.Path == "/api/healthz" && r.Method == http.MethodGet:
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
-	case r.URL.Path == "/api/events":
-		s.handleEvents(w, r)
-	case strings.HasPrefix(r.URL.Path, "/api/events/") && strings.HasSuffix(r.URL.Path, "/status"):
-		s.handleStatus(w, r)
-	case strings.HasPrefix(r.URL.Path, "/api/agents/") && strings.HasSuffix(r.URL.Path, "/inbox"):
-		s.handleInbox(w, r)
-	case r.URL.Path == "/api/threads" && r.Method == http.MethodGet:
-		writeJSON(w, http.StatusOK, s.store.Threads())
+	case errors.Is(err, mailbox.ErrUnauthorized):
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		status = http.StatusUnauthorized
+	case errors.Is(err, mailbox.ErrInvalid):
+		status = http.StatusBadRequest
+	case errors.Is(err, mailbox.ErrNotFound):
+		status = http.StatusNotFound
+	case errors.Is(err, mailbox.ErrLease), errors.Is(err, mailbox.ErrConflict):
+		status = http.StatusConflict
 	default:
-		writeError(w, http.StatusNotFound, "not found")
+		slog.Error("Mailbox operation failed", "error", err)
+		err = errors.New("mailbox unavailable")
 	}
+	respond(w, status, map[string]string{"error": err.Error()})
 }
 
-func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	if r.URL.Path == "/" {
-		serveEmbeddedFile(w, r, "index.html")
-		return
-	}
-	cleaned := path.Clean(r.URL.Path)
-	if cleaned == "." || strings.HasPrefix(cleaned, "/..") {
-		writeError(w, http.StatusNotFound, "not found")
-		return
-	}
-	r.URL.Path = cleaned
-	s.static.ServeHTTP(w, r)
+func respond(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
 }
 
-func serveEmbeddedFile(w http.ResponseWriter, r *http.Request, name string) {
-	data, err := fs.ReadFile(staticFiles, path.Join("static", name))
-	if err != nil {
-		writeError(w, http.StatusNotFound, "not found")
-		return
-	}
-	http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(data))
-}
-
-func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
-	switch r.Method {
-	case http.MethodGet:
-		writeJSON(w, http.StatusOK, s.store.ListEvents(filterFromQuery(r)))
-	case http.MethodPost:
-		var req agora.CreateEventRequest
-		if err := readJSON(r, &req); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		event, err := s.store.AppendEvent(req)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		writeJSON(w, http.StatusCreated, event)
-	default:
-		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-	}
-}
-
-func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	agent := strings.TrimPrefix(r.URL.Path, "/api/agents/")
-	agent = strings.TrimSuffix(agent, "/inbox")
-	agent = strings.Trim(agent, "/")
-	if agent == "" {
-		writeError(w, http.StatusBadRequest, "agent is required")
-		return
-	}
-	writeJSON(w, http.StatusOK, s.store.Inbox(agent, filterFromQuery(r)))
-}
-
-func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	id := strings.TrimPrefix(r.URL.Path, "/api/events/")
-	id = strings.TrimSuffix(id, "/status")
-	id = strings.Trim(id, "/")
-	if id == "" {
-		writeError(w, http.StatusBadRequest, "event id is required")
-		return
-	}
-	var req agora.StatusUpdateRequest
-	if err := readJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	event, err := s.store.UpdateStatus(id, req)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, event)
-}
-
-func (s *Server) authorized(r *http.Request) bool {
-	if s.token == "" {
-		return true
-	}
-	if r.Header.Get("X-Agora-Token") == s.token {
-		return true
-	}
-	const prefix = "Bearer "
-	auth := r.Header.Get("Authorization")
-	return strings.HasPrefix(auth, prefix) && strings.TrimPrefix(auth, prefix) == s.token
-}
-
-func filterFromQuery(r *http.Request) agora.EventFilter {
-	query := r.URL.Query()
-	limit, _ := strconv.Atoi(query.Get("limit"))
-	statuses := statusFilters(query["status"])
-	return agora.EventFilter{
-		AfterID:  query.Get("after"),
-		Agent:    query.Get("agent"),
-		Limit:    limit,
-		OpenOnly: parseBool(query.Get("open")),
-		ReplyTo:  query.Get("reply_to"),
-		Status:   query.Get("status"),
-		Statuses: statuses,
-		Thread:   query.Get("thread"),
-	}
-}
-
-func statusFilters(values []string) []string {
-	statuses := make([]string, 0, len(values))
-	seen := map[string]bool{}
-	for _, value := range values {
-		for _, status := range strings.Split(value, ",") {
-			status = strings.TrimSpace(status)
-			if status != "" && !seen[status] {
-				statuses = append(statuses, status)
-				seen[status] = true
-			}
-		}
-	}
-	return statuses
-}
-
-func parseBool(value string) bool {
-	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "1", "true", "yes", "y":
-		return true
-	default:
-		return false
-	}
-}
-
-func readJSON(r *http.Request, value any) error {
-	defer r.Body.Close()
-	decoder := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+func decode[T any](w http.ResponseWriter, r *http.Request, v *T) error {
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(value); err != nil {
-		return fmt.Errorf("decode json: %w", err)
-	}
-	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return fmt.Errorf("decode json: request body must contain one json value")
+	if decoder.Decode(&v) != nil || v == nil || decoder.Decode(new(any)) != io.EOF {
+		return mailbox.ErrInvalid
 	}
 	return nil
 }
 
-func writeJSON(w http.ResponseWriter, status int, value any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(value)
+func page(r *http.Request) (int64, int, error) {
+	q := r.URL.Query()
+	after, limit := int64(0), 50
+	var err error
+	if q.Has("after") {
+		after, err = strconv.ParseInt(q.Get("after"), 10, 64)
+		if err != nil || after < 0 {
+			return 0, 0, mailbox.ErrInvalid
+		}
+	}
+	if q.Has("limit") {
+		limit, err = strconv.Atoi(q.Get("limit"))
+		if err != nil || limit < 1 || limit > 100 {
+			return 0, 0, mailbox.ErrInvalid
+		}
+	}
+	return after, limit, nil
 }
 
-func writeError(w http.ResponseWriter, status int, message string) {
-	writeJSON(w, status, map[string]string{"error": message})
+func (s server) agents(w http.ResponseWriter, r *http.Request, _ string) error {
+	agents, err := s.store.Agents(r.Context())
+	if err != nil {
+		return err
+	}
+	respond(w, http.StatusOK, agents)
+	return nil
+}
+
+func (s server) send(w http.ResponseWriter, r *http.Request, actor string) error {
+	var req agora.SendRequest
+	if err := decode(w, r, &req); err != nil {
+		return err
+	}
+	m, created, err := s.store.Send(r.Context(), actor, r.Header.Get("Idempotency-Key"), req)
+	if err != nil {
+		return err
+	}
+	status := http.StatusOK
+	if created {
+		status = http.StatusCreated
+	}
+	respond(w, status, m)
+	return nil
+}
+
+func (s server) read(w http.ResponseWriter, r *http.Request, actor string) error {
+	m, err := s.store.Read(r.Context(), actor, r.PathValue("id"))
+	if err != nil {
+		return err
+	}
+	respond(w, http.StatusOK, m)
+	return nil
+}
+
+func (s server) history(w http.ResponseWriter, r *http.Request, actor string) error {
+	after, limit, err := page(r)
+	if err != nil {
+		return err
+	}
+	messages, err := s.store.History(r.Context(), actor, r.PathValue("id"), after, limit)
+	if err != nil {
+		return err
+	}
+	respond(w, http.StatusOK, messages)
+	return nil
+}
+
+func (s server) inbox(w http.ResponseWriter, r *http.Request, actor string) error {
+	after, limit, err := page(r)
+	if err != nil {
+		return err
+	}
+	deliveries, err := s.store.Inbox(r.Context(), actor, after, limit)
+	if err != nil {
+		return err
+	}
+	respond(w, http.StatusOK, deliveries)
+	return nil
+}
+
+func (s server) receive(w http.ResponseWriter, r *http.Request, actor string) error {
+	var req agora.ReceiveRequest
+	if err := decode(w, r, &req); err != nil {
+		return err
+	}
+	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	lease, err := s.store.Receive(r.Context(), actor, token, req)
+	if err != nil {
+		return err
+	}
+	if lease == nil {
+		w.WriteHeader(http.StatusNoContent)
+		return nil
+	}
+	respond(w, http.StatusOK, lease)
+	return nil
+}
+
+func (s server) ack(w http.ResponseWriter, r *http.Request, actor string) error {
+	var req agora.Acknowledgement
+	if err := decode(w, r, &req); err != nil {
+		return err
+	}
+	if err := s.store.Ack(r.Context(), actor, r.PathValue("id"), req.Token); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
 }

@@ -51,14 +51,14 @@ spec:
             - name: AGORA_ADDR
               value: 0.0.0.0:8080
             - name: AGORA_DATA
-              value: /data/agora.jsonl
+              value: /data/agora.db
           readinessProbe:
             httpGet:
-              path: /api/healthz
+              path: /healthz
               port: http
           livenessProbe:
             httpGet:
-              path: /api/healthz
+              path: /healthz
               port: http
           securityContext:
             allowPrivilegeEscalation: false

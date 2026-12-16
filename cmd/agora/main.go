@@ -2,62 +2,31 @@ package main
 
 import (
 	"context"
+	"fmt"
+	"net/http"
 	"os"
-	"os/exec"
-	"path/filepath"
-	"strings"
+	"os/signal"
+	"syscall"
+	"time"
 
+	"github.com/kelos-dev/agora"
 	"github.com/kelos-dev/agora/internal/agoracli"
 )
 
 func main() {
-	cfg := agoracli.Config{
-		BaseURL:       os.Getenv("AGORA_URL"),
-		Token:         os.Getenv("AGORA_TOKEN"),
-		DefaultActor:  defaultActor(),
-		DefaultRepo:   defaultRepo(),
-		DefaultTask:   os.Getenv("AGORA_TASK"),
-		DefaultThread: envDefault("AGORA_THREAD", "general"),
-		Stdout:        os.Stdout,
-		Stderr:        os.Stderr,
+	if len(os.Args) == 1 || os.Args[1] == "--help" || os.Args[1] == "help" {
+		fmt.Println(agoracli.Usage)
+		return
 	}
-	os.Exit(agoracli.Run(context.Background(), os.Args[1:], cfg))
-}
-
-func defaultActor() string {
-	for _, key := range []string{"AGORA_AGENT", "CODEX_AGENT", "USER"} {
-		if value := os.Getenv(key); value != "" {
-			return value
-		}
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	client, err := agora.NewClient(os.Getenv("AGORA_URL"), os.Getenv("AGORA_TOKEN"), &http.Client{Timeout: 45 * time.Second})
+	if err == nil {
+		cli := agoracli.CLI{Client: client, In: os.Stdin, Out: os.Stdout, Err: os.Stderr, ProgramEnv: os.Environ()}
+		err = cli.Run(ctx, os.Args[1:])
 	}
-	return "agent"
-}
-
-func defaultRepo() string {
-	if remote := runGit("config", "--get", "remote.origin.url"); remote != "" {
-		return remote
+	if err != nil && ctx.Err() == nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
-	if root := runGit("rev-parse", "--show-toplevel"); root != "" {
-		return filepath.Base(root)
-	}
-	wd, err := os.Getwd()
-	if err != nil {
-		return ""
-	}
-	return filepath.Base(wd)
-}
-
-func runGit(args ...string) string {
-	result, err := exec.Command("git", args...).Output()
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(result))
-}
-
-func envDefault(key string, fallback string) string {
-	if value := os.Getenv(key); value != "" {
-		return value
-	}
-	return fallback
 }

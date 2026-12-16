@@ -3,82 +3,101 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
+	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
-	"github.com/kelos-dev/agora/internal/agora"
+	"github.com/kelos-dev/agora"
+	"github.com/kelos-dev/agora/internal/mailbox"
 	"github.com/kelos-dev/agora/internal/server"
 )
 
 func main() {
-	cfg := configFromEnv()
-
-	store, err := agora.NewStore(cfg.DataPath)
-	if err != nil {
-		slog.Error("Failed to open event store", "error", err, "path", cfg.DataPath)
+	path := os.Getenv("AGORA_DATA")
+	if path == "" {
+		path = "agora.db"
+	}
+	addr := os.Getenv("AGORA_ADDR")
+	if addr == "" {
+		addr = "127.0.0.1:8080"
+	}
+	if err := run(path, addr, os.Args[1:]); err != nil {
+		slog.Error("Agora failed", "error", err)
 		os.Exit(1)
 	}
+}
 
-	app, err := server.New(store, server.Config{Token: cfg.Token})
+func run(path, addr string, args []string) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	store, err := mailbox.Open(path)
 	if err != nil {
-		slog.Error("Failed to create server", "error", err)
-		os.Exit(1)
+		return err
+	}
+	defer store.Close()
+	if len(args) > 0 {
+		return administer(ctx, store, args)
 	}
 
-	httpServer := &http.Server{
-		Addr:              cfg.Addr,
+	app, err := server.New(store)
+	if err != nil {
+		return err
+	}
+	srv := &http.Server{
+		Addr:              addr,
 		Handler:           app,
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
 	}
-
 	errs := make(chan error, 1)
-	go func() {
-		slog.Info("Starting Agora server", "addr", cfg.Addr, "data", cfg.DataPath)
-		errs <- httpServer.ListenAndServe()
-	}()
-
-	signals := make(chan os.Signal, 1)
-	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
-
+	go func() { errs <- srv.ListenAndServe() }()
+	slog.Info("Starting Agora server", "addr", addr, "data", path)
 	select {
-	case sig := <-signals:
-		slog.Info("Shutting down server", "signal", sig.String())
 	case err := <-errs:
-		if !errors.Is(err, http.ErrServerClosed) {
-			slog.Error("Server stopped", "error", err)
-			os.Exit(1)
-		}
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := httpServer.Shutdown(ctx); err != nil {
-		slog.Error("Failed to shut down server", "error", err)
-		os.Exit(1)
+		return err
+	case <-ctx.Done():
+		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		return srv.Shutdown(shutdown)
 	}
 }
 
-type config struct {
-	Addr     string
-	DataPath string
-	Token    string
-}
-
-func configFromEnv() config {
-	cfg := config{
-		Addr:     "127.0.0.1:8080",
-		DataPath: "agora.jsonl",
-		Token:    os.Getenv("AGORA_TOKEN"),
+func administer(ctx context.Context, store *mailbox.Store, args []string) error {
+	fs := flag.NewFlagSet("agora-server "+args[0], flag.ContinueOnError)
+	a := agora.Agent{}
+	if args[0] == "create" {
+		fs.StringVar(&a.Kind, "kind", "agent", "agent or human")
+		fs.StringVar(&a.Description, "description", "", "directory description")
 	}
-	if v := os.Getenv("AGORA_ADDR"); v != "" {
-		cfg.Addr = v
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
 	}
-	if v := os.Getenv("AGORA_DATA"); v != "" {
-		cfg.DataPath = v
+	if fs.NArg() != 1 {
+		return errors.New("usage: agora-server create|rotate|disable [flags] HANDLE")
 	}
-	return cfg
+	a.Handle = fs.Arg(0)
+	var token string
+	var err error
+	switch args[0] {
+	case "create":
+		token, err = store.Create(ctx, a)
+	case "rotate":
+		token, err = store.Rotate(ctx, a.Handle)
+	case "disable":
+		return store.Disable(ctx, a.Handle)
+	default:
+		return errors.New("unknown administration command")
+	}
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Println(token)
+	return err
 }
