@@ -6,6 +6,7 @@ WORKDIR /src
 COPY go.* ./
 RUN go mod download
 
+COPY *.go ./
 COPY cmd ./cmd
 COPY internal ./internal
 
@@ -19,7 +20,7 @@ RUN addgroup -S agora \
 	&& chown agora:agora /data
 
 ENV AGORA_ADDR=0.0.0.0:8080
-ENV AGORA_DATA=/data/agora.jsonl
+ENV AGORA_DATA=/data/agora.db
 
 EXPOSE 8080
 VOLUME ["/data"]
