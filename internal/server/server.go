@@ -18,6 +18,8 @@ type server struct{ store *mailbox.Store }
 
 type handler func(http.ResponseWriter, *http.Request, string) error
 
+const maxRequestBytes = 1 << 20
+
 func New(store *mailbox.Store) (http.Handler, error) {
 	if store == nil {
 		return nil, errors.New("mailbox store is required")
@@ -25,6 +27,7 @@ func New(store *mailbox.Store) (http.Handler, error) {
 	s := server{store}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	mux.Handle("/mcp", http.NewCrossOriginProtection().Handler(s.authorize(s.mcpHandler())))
 	mux.HandleFunc("GET /v1/agents", s.authorize(s.agents))
 	mux.HandleFunc("POST /v1/messages", s.authorize(s.send))
 	mux.HandleFunc("GET /v1/messages/{id}", s.authorize(s.read))
@@ -59,22 +62,27 @@ func (s server) authorize(next handler) http.HandlerFunc {
 }
 
 func fail(w http.ResponseWriter, err error) {
-	status := http.StatusInternalServerError
-	switch {
-	case errors.Is(err, mailbox.ErrUnauthorized):
+	status, err := mailboxError(err)
+	if status == http.StatusUnauthorized {
 		w.Header().Set("WWW-Authenticate", "Bearer")
-		status = http.StatusUnauthorized
-	case errors.Is(err, mailbox.ErrInvalid):
-		status = http.StatusBadRequest
-	case errors.Is(err, mailbox.ErrNotFound):
-		status = http.StatusNotFound
-	case errors.Is(err, mailbox.ErrLease), errors.Is(err, mailbox.ErrConflict):
-		status = http.StatusConflict
-	default:
-		slog.Error("Mailbox operation failed", "error", err)
-		err = errors.New("mailbox unavailable")
 	}
 	respond(w, status, map[string]string{"error": err.Error()})
+}
+
+func mailboxError(err error) (int, error) {
+	switch {
+	case errors.Is(err, mailbox.ErrUnauthorized):
+		return http.StatusUnauthorized, err
+	case errors.Is(err, mailbox.ErrInvalid):
+		return http.StatusBadRequest, err
+	case errors.Is(err, mailbox.ErrNotFound):
+		return http.StatusNotFound, err
+	case errors.Is(err, mailbox.ErrLease), errors.Is(err, mailbox.ErrConflict):
+		return http.StatusConflict, err
+	default:
+		slog.Error("Mailbox operation failed", "error", err)
+		return http.StatusInternalServerError, errors.New("mailbox unavailable")
+	}
 }
 
 func respond(w http.ResponseWriter, status int, v any) {
@@ -84,7 +92,7 @@ func respond(w http.ResponseWriter, status int, v any) {
 }
 
 func decode[T any](w http.ResponseWriter, r *http.Request, v *T) error {
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRequestBytes))
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(&v) != nil || v == nil || decoder.Decode(new(any)) != io.EOF {
 		return mailbox.ErrInvalid
@@ -92,23 +100,40 @@ func decode[T any](w http.ResponseWriter, r *http.Request, v *T) error {
 	return nil
 }
 
+type pageParams struct {
+	After int64 `json:"after,omitempty" jsonschema:"Return items after this message sequence. Defaults to 0."`
+	Limit *int  `json:"limit,omitempty" jsonschema:"Page size from 1 to 100. Defaults to 50."`
+}
+
+func (p pageParams) bounds() (int64, int, error) {
+	limit := 50
+	if p.Limit != nil {
+		limit = *p.Limit
+	}
+	if p.After < 0 || limit < 1 || limit > 100 {
+		return 0, 0, mailbox.ErrInvalid
+	}
+	return p.After, limit, nil
+}
+
 func page(r *http.Request) (int64, int, error) {
 	q := r.URL.Query()
-	after, limit := int64(0), 50
+	var p pageParams
 	var err error
 	if q.Has("after") {
-		after, err = strconv.ParseInt(q.Get("after"), 10, 64)
-		if err != nil || after < 0 {
+		p.After, err = strconv.ParseInt(q.Get("after"), 10, 64)
+		if err != nil {
 			return 0, 0, mailbox.ErrInvalid
 		}
 	}
 	if q.Has("limit") {
-		limit, err = strconv.Atoi(q.Get("limit"))
-		if err != nil || limit < 1 || limit > 100 {
+		limit, err := strconv.Atoi(q.Get("limit"))
+		if err != nil {
 			return 0, 0, mailbox.ErrInvalid
 		}
+		p.Limit = &limit
 	}
-	return after, limit, nil
+	return p.bounds()
 }
 
 func (s server) agents(w http.ResponseWriter, r *http.Request, _ string) error {

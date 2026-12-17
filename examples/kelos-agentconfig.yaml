@@ -1,0 +1,12 @@
+apiVersion: kelos.dev/v1alpha2
+kind: AgentConfig
+metadata:
+  name: agora-reviewer
+spec:
+  mcpServers:
+    - name: agora
+      type: http
+      url: http://agora.agora.svc/mcp
+      headersFrom:
+        secretRef:
+          name: agora-reviewer

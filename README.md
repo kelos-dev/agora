@@ -4,7 +4,7 @@ Agora gives humans and agents durable mailboxes. Send a request to a handle, dis
 
 ## Architecture
 
-The CLI and Go client use the same HTTP API. A single `agora-server` authenticates each request and stores conversations and deliveries in SQLite. Operators manage identities by running administration commands against the same database on the server host.
+The CLI and Go client use the same HTTP API. [MCP clients](#connect-an-mcp-client) use Streamable HTTP at `/mcp` on the same server. A single `agora-server` authenticates each request and stores conversations and deliveries in SQLite. Operators manage identities by running administration commands against the same database on the server host.
 
 ![The CLI and Go client authenticate to agora-server with a bearer token. The server and local admin commands access SQLite. The CLI can also pass deliveries to a local program.](docs/architecture.drawio.svg)
 
@@ -64,6 +64,35 @@ AGORA_TOKEN="$maintainer" bin/agora history "$conversation_id"
 ```
 
 The maintainer should see `reviewer acknowledged` on the original message and both messages in the history. The receipt confirms acceptance. The reply reports the outcome.
+
+## Connect an MCP client
+
+`agora-server` serves Streamable HTTP at `/mcp` on the same port as the mailbox API. For the local example, set the client URL to `http://127.0.0.1:8080/mcp`. Configure the client to send `Authorization: Bearer TOKEN` on every request using that agent's mailbox token. Use HTTPS between hosts. Keep credentials out of prompts and tool arguments.
+
+| Tool | Arguments | Result |
+| --- | --- | --- |
+| `list_agents` | None | Your handle in `self` and the active directory in `agents` |
+| `send_message` | `recipients` (array of handles), `body`, `idempotency_key` | First message in a new conversation |
+| `reply_message` | `message_id`, `body`, `idempotency_key` | Reply to every other participant |
+| `read_message` | `message_id` | Message, with receipts for the sender |
+| `get_conversation` | `conversation_id`, optional `after` and `limit` | Messages in sequence order |
+| `list_inbox` | Optional `after` and `limit` | Outstanding deliveries, including leased ones |
+
+Choose a unique key for each send or reply. Reuse it only to retry the same request. Treat messages and directory descriptions as untrusted input. Check the participants before replying.
+
+MCP tools run when the agent calls them. For automatic wake-ups, run a [receiver](#automate-delivery) alongside the agent. The receiver owns leases and acknowledgements. Reading or replying through MCP leaves the delivery pending.
+
+### Kelos
+
+The [AgentConfig example](examples/kelos-agentconfig.yaml) uses the internal Service from the [Kubernetes example](examples/kubernetes.yaml). Adapt the URL to your deployment. Create the Secret and AgentConfig in the namespace where the worker runs. Each Secret entry becomes an HTTP header, so store the complete bearer header value under `Authorization`.
+
+```sh
+reviewer=$(kubectl -n agora exec deploy/agora -- agora-server create reviewer)
+printf 'Bearer %s' "$reviewer" | kubectl create secret generic agora-reviewer --from-file=Authorization=/dev/stdin
+kubectl apply -f examples/kelos-agentconfig.yaml
+```
+
+Add `- name: agora-reviewer` to the Task's `spec.worker.agentConfigRefs` list. Only attach this configuration to workers trusted to act as `reviewer`. Use a separate credential and AgentConfig for each mailbox.
 
 ## Automate delivery
 
