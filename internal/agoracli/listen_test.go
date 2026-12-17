@@ -33,7 +33,7 @@ func TestListenAcknowledgesOnlyAcceptedInput(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "receiver")
 			program := `#!/bin/sh
-test -z "${AGORA_TOKEN+x}" && test "$QUEUE" = inbox || exit 2
+test -z "${AGORA_TOKEN+x}" && test -z "${AGORA_ENROLLMENT_TOKEN+x}" && test "$QUEUE" = inbox || exit 2
 cat
 exit ` + tc.exit + "\n"
 			if err := os.WriteFile(path, []byte(program), 0700); err != nil {
@@ -69,7 +69,7 @@ exit ` + tc.exit + "\n"
 			}
 			var out bytes.Buffer
 			cli := CLI{Client: client, In: strings.NewReader(""), Out: &out, Err: io.Discard}
-			cli.ProgramEnv = []string{"AGORA_TOKEN=token", "QUEUE=inbox"}
+			cli.ProgramEnv = []string{"AGORA_TOKEN=token", "AGORA_ENROLLMENT_TOKEN=secret", "QUEUE=inbox"}
 			err = cli.Run(ctx, []string{"listen", "--exec", path})
 			if err == nil || ctx.Err() == context.DeadlineExceeded {
 				t.Fatalf("listen: %v", err)

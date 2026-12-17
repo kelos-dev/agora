@@ -52,7 +52,7 @@ func (c CLI) submit(ctx context.Context, path string, d agora.Delivery) error {
 	cmd := exec.CommandContext(ctx, path)
 	cmd.Env = make([]string, 0, len(c.ProgramEnv))
 	for _, pair := range c.ProgramEnv {
-		if !strings.HasPrefix(pair, "AGORA_TOKEN=") {
+		if !strings.HasPrefix(pair, "AGORA_TOKEN=") && !strings.HasPrefix(pair, "AGORA_ENROLLMENT_TOKEN=") {
 			cmd.Env = append(cmd.Env, pair)
 		}
 	}

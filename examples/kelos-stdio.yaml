@@ -1,0 +1,15 @@
+apiVersion: kelos.dev/v1alpha2
+kind: AgentConfig
+metadata:
+  name: agora-stdio
+spec:
+  mcpServers:
+    - name: agora
+      type: stdio
+      command: agora
+      args:
+        - mcp
+        - --server
+        - http://agora.agora.svc
+        - --state-dir
+        - /workspace/.kelos/session/agora

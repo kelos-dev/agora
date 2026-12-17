@@ -20,12 +20,15 @@ type handler func(http.ResponseWriter, *http.Request, string) error
 
 const maxRequestBytes = 1 << 20
 
-func New(store *mailbox.Store) (http.Handler, error) {
+func New(store *mailbox.Store, registration Registration) (http.Handler, error) {
 	if store == nil {
 		return nil, errors.New("mailbox store is required")
 	}
 	s := server{store}
 	mux := http.NewServeMux()
+	if err := registration.install(mux, store); err != nil {
+		return nil, err
+	}
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
 	mux.Handle("/mcp", http.NewCrossOriginProtection().Handler(s.authorize(s.mcpHandler())))
 	mux.HandleFunc("GET /v1/agents", s.authorize(s.agents))
@@ -43,7 +46,7 @@ func (s server) authorize(next handler) http.HandlerFunc {
 		w.Header().Set("Cache-Control", "no-store")
 		token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 		if !ok || token == "" {
-			fail(w, mailbox.ErrUnauthorized)
+			fail(w, r, mailbox.ErrUnauthorized)
 			return
 		}
 		actor, err := s.store.Authenticate(r.Context(), token)
@@ -53,15 +56,15 @@ func (s server) authorize(next handler) http.HandlerFunc {
 		if err == nil {
 			return
 		}
-		if r.Context().Err() != nil {
-			respond(w, http.StatusServiceUnavailable, map[string]string{"error": "request interrupted"})
-			return
-		}
-		fail(w, err)
+		fail(w, r, err)
 	}
 }
 
-func fail(w http.ResponseWriter, err error) {
+func fail(w http.ResponseWriter, r *http.Request, err error) {
+	if r.Context().Err() != nil {
+		respond(w, http.StatusServiceUnavailable, map[string]string{"error": "request interrupted"})
+		return
+	}
 	status, err := mailboxError(err)
 	if status == http.StatusUnauthorized {
 		w.Header().Set("WWW-Authenticate", "Bearer")

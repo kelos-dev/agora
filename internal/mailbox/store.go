@@ -90,6 +90,30 @@ func (s *Store) Create(ctx context.Context, a agora.Agent) (string, error) {
 	return token, nil
 }
 
+// Register uses the same handle on retry, even when the first response was
+// lost. A retry must never restore a revoked or rotated credential.
+func (s *Store) Register(ctx context.Context, hash [sha256.Size]byte, description string) (handle string, created bool, err error) {
+	id := sha256.Sum256(hash[:])
+	handle = fmt.Sprintf("agent-%x", id[:12])
+	res, err := s.db.ExecContext(ctx, `INSERT INTO identities(handle,kind,description,token_hash)
+		VALUES (?, 'agent', ?, ?) ON CONFLICT DO NOTHING`, handle, description, hash[:])
+	if err != nil {
+		return "", false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return "", false, err
+	}
+	if n == 1 {
+		return handle, true, nil
+	}
+	err = s.db.QueryRowContext(ctx, "SELECT handle FROM identities WHERE handle=? AND token_hash=?", handle, hash[:]).Scan(&handle)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, ErrUnauthorized
+	}
+	return handle, false, err
+}
+
 // Rotate replaces a credential and enables the identity.
 func (s *Store) Rotate(ctx context.Context, handle string) (string, error) {
 	token := rand.Text()
