@@ -25,11 +25,16 @@ type fixture struct {
 
 func start(t *testing.T, path string) *fixture {
 	t.Helper()
+	return startWithRegistration(t, path, server.Registration{})
+}
+
+func startWithRegistration(t *testing.T, path string, registration server.Registration) *fixture {
+	t.Helper()
 	store, err := mailbox.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler, err := server.New(store)
+	handler, err := server.New(store, registration)
 	if err != nil {
 		t.Fatal(err)
 	}

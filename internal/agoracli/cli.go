@@ -14,6 +14,7 @@ import (
 )
 
 const Usage = `Usage: agora COMMAND [options]
+  mcp --server URL [--state-dir DIR] [--description TEXT]
   agents
   send [--key KEY] HANDLE[,HANDLE...] BODY
   reply [--key KEY] MESSAGE_ID BODY
@@ -24,7 +25,8 @@ const Usage = `Usage: agora COMMAND [options]
   ack --stdin
   listen --exec PROGRAM
 
-Set AGORA_URL and AGORA_TOKEN. Use --json for machine-readable output.
+MCP registers its own mailbox. Set AGORA_ENROLLMENT_TOKEN for private registration.
+For other commands set AGORA_URL and AGORA_TOKEN. Use --json for machine-readable output.
 Receive always returns JSON and prints nothing when the mailbox is empty.`
 
 type CLI struct {

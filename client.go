@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+
+	"github.com/kelos-dev/agora/internal/endpoint"
 )
 
 // Client addresses one authenticated mailbox.
@@ -22,17 +24,14 @@ type Client struct {
 // NewClient accepts an origin or proxy base path. Allow more than 30 seconds
 // for the HTTP timeout when using long polls.
 func NewClient(base, token string, httpClient *http.Client) (*Client, error) {
-	u, err := url.Parse(base)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
-		return nil, errors.New("an HTTP or HTTPS Agora URL is required")
+	base, hc, err := endpoint.New(base, httpClient)
+	if err != nil {
+		return nil, err
 	}
-	if token == "" || strings.ContainsAny(token, " \r\n\t") || httpClient == nil {
-		return nil, errors.New("a token and HTTP client are required")
+	if token == "" || strings.ContainsAny(token, " \r\n\t") {
+		return nil, errors.New("a token is required")
 	}
-	// Credentials and lease bodies are scoped to this server.
-	hc := *httpClient
-	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &Client{base: strings.TrimRight(base, "/") + "/v1", token: token, http: &hc}, nil
+	return &Client{base: base + "/v1", token: token, http: hc}, nil
 }
 
 // APIError describes a non-success response.

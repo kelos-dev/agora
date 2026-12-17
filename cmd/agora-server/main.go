@@ -27,13 +27,17 @@ func main() {
 	if addr == "" {
 		addr = "127.0.0.1:8080"
 	}
-	if err := run(path, addr, os.Args[1:]); err != nil {
+	registration := server.Registration{
+		Mode:            os.Getenv("AGORA_REGISTRATION"),
+		EnrollmentToken: os.Getenv("AGORA_ENROLLMENT_TOKEN"),
+	}
+	if err := run(path, addr, registration, os.Args[1:]); err != nil {
 		slog.Error("Agora failed", "error", err)
 		os.Exit(1)
 	}
 }
 
-func run(path, addr string, args []string) error {
+func run(path, addr string, registration server.Registration, args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	store, err := mailbox.Open(path)
@@ -45,7 +49,7 @@ func run(path, addr string, args []string) error {
 		return administer(ctx, store, args)
 	}
 
-	app, err := server.New(store)
+	app, err := server.New(store, registration)
 	if err != nil {
 		return err
 	}
