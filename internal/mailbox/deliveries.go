@@ -103,7 +103,10 @@ func (s *Store) claim(ctx context.Context, actor, token, id string) (*agora.Leas
 	if _, err := tx.ExecContext(ctx, "UPDATE deliveries SET lease_hash=?,expiry_ms=?,attempts=attempts+1 WHERE id=?", digest(d.Token), expires.UnixMilli(), d.ID); err != nil {
 		return nil, next, err
 	}
-	if err := scanMessage(tx.QueryRowContext(ctx, "SELECT "+messageColumns+" FROM messages m WHERE m.seq=?", seq), &d.Message); err != nil {
+	row := tx.QueryRowContext(ctx, "SELECT "+messageColumns+`,coalesce(i.description,'')
+        FROM messages m LEFT JOIN identities i ON i.handle=m.sender AND i.token_hash IS NOT NULL
+        WHERE m.seq=?`, seq)
+	if err := scanMessage(row, &d.Message, &d.SenderDescription); err != nil {
 		return nil, next, err
 	}
 	if err := tx.Commit(); err != nil {

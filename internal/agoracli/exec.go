@@ -24,6 +24,8 @@ func NewExecHandler(program string, env []string, stdout, stderr io.Writer) (Del
 		}
 	}
 	return func(ctx context.Context, d agora.Delivery) error {
+		// Directory labels are for display only and outside the program input contract.
+		d.SenderDescription = ""
 		data, err := json.Marshal(d)
 		if err != nil {
 			return err

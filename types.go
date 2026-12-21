@@ -40,6 +40,8 @@ type Delivery struct {
 	ID             string     `json:"delivery_id"`
 	Message        Message    `json:"message"`
 	LeaseExpiresAt *time.Time `json:"lease_expires_at,omitempty"`
+	// SenderDescription is an untrusted directory label supplied on receive.
+	SenderDescription string `json:"sender_description,omitempty"`
 }
 
 // Lease grants temporary authority to acknowledge a delivery. Keep Token private.
