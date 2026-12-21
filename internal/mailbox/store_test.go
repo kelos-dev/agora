@@ -66,6 +66,29 @@ func TestSendIsAtomicAndRetrySafe(t *testing.T) {
 	}
 }
 
+func TestReceiveOmitsDisabledSenderDescription(t *testing.T) {
+	s, tokens := setup(t)
+	ctx := t.Context()
+	sender := agora.Agent{Handle: "peer", Kind: "agent", Description: "Reviewer"}
+	if _, err := s.Create(ctx, sender); err != nil {
+		t.Fatal(err)
+	}
+	req := agora.SendRequest{Recipients: []string{"bob"}, Body: "review"}
+	if _, _, err := s.Send(ctx, sender.Handle, "key", req); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Disable(ctx, sender.Handle); err != nil {
+		t.Fatal(err)
+	}
+	lease, err := s.Receive(ctx, "bob", tokens["bob"], agora.ReceiveRequest{})
+	if err != nil || lease == nil {
+		t.Fatalf("expected a delivery after disabling the sender: %v", err)
+	}
+	if lease.SenderDescription != "" || lease.Message.Sender != sender.Handle || lease.Message.Body != req.Body {
+		t.Fatalf("unexpected delivery: %+v", lease.Delivery)
+	}
+}
+
 func TestConcurrentClaims(t *testing.T) {
 	s, tokens := setup(t)
 	ctx := t.Context()
