@@ -4,36 +4,35 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
-	"strings"
+	"sync"
 
+	"github.com/kelos-dev/agora"
 	"github.com/kelos-dev/agora/internal/endpoint"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 type MCPConfig struct {
-	Server          string
-	StateDir        string
-	Description     string
-	EnrollmentToken string
+	MailboxConfig
+	Handler DeliveryHandler
+	Stderr  io.Writer
 }
 
-// RunMCP exposes the remote server's tools over a local MCP transport.
+// RunMCP exposes remote tools and optionally delivers mail
+// for the lifetime of the initialized local MCP connection.
 func RunMCP(ctx context.Context, config MCPConfig, client *http.Client, local mcp.Transport) error {
 	base, hc, err := endpoint.New(config.Server, client)
 	if err != nil {
 		return err
 	}
-	if local == nil || config.StateDir == "" {
-		return errors.New("an MCP transport and a private state directory are required")
+	if local == nil {
+		return errors.New("an MCP transport is required")
 	}
-	if len(config.Description) > 256 {
-		return errors.New("description exceeds 256 bytes")
+	if config.Handler != nil && config.Stderr == nil {
+		return errors.New("delivery requires a diagnostic writer")
 	}
-	if strings.ContainsAny(config.EnrollmentToken, " \t\r\n") {
-		return errors.New("invalid AGORA_ENROLLMENT_TOKEN")
-	}
-	token, err := mailboxToken(ctx, base, config, hc)
+	token, err := mailboxToken(ctx, base, config.MailboxConfig, hc)
 	if err != nil {
 		return err
 	}
@@ -55,7 +54,45 @@ func RunMCP(ctx context.Context, config MCPConfig, client *http.Client, local mc
 			return remote.CallTool(ctx, &mcp.CallToolParams{Name: tool.Name, Arguments: req.Params.Arguments})
 		})
 	}
-	return srv.Run(ctx, local)
+	if config.Handler == nil {
+		return srv.Run(ctx, local)
+	}
+	mailbox, err := agora.NewClient(base, token, client)
+	if err != nil {
+		return err
+	}
+	cli := CLI{Client: mailbox, Err: config.Stderr}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var listener sync.WaitGroup
+	var listenerErr error
+	start := sync.OnceFunc(func() {
+		listener.Go(func() {
+			listenerErr = config.Listen(ctx, cli, config.Handler)
+			cancel()
+		})
+	})
+	// Stateless MCP hosts can discover or call tools without sending
+	// notifications/initialized. Start once, using the bridge lifetime.
+	srv.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			result, err := next(ctx, method, req)
+			if err == nil {
+				switch method {
+				case "notifications/initialized", "server/discover", "tools/list", "tools/call":
+					start()
+				}
+			}
+			return result, err
+		}
+	})
+	err = srv.Run(ctx, local)
+	cancel()
+	listener.Wait()
+	if listenerErr != nil && !errors.Is(listenerErr, context.Canceled) {
+		return fmt.Errorf("mailbox listener: %w", listenerErr)
+	}
+	return err
 }
 
 type bearerTransport struct {

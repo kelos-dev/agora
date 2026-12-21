@@ -13,18 +13,56 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
+
+	"github.com/kelos-dev/agora"
+	"github.com/kelos-dev/agora/internal/endpoint"
 )
+
+// MailboxConfig identifies a self-registered mailbox shared by local clients.
+type MailboxConfig struct {
+	Server          string
+	StateDir        string
+	Description     string
+	EnrollmentToken string
+}
+
+func (config MailboxConfig) Client(ctx context.Context, client *http.Client) (*agora.Client, error) {
+	base, hc, err := endpoint.New(config.Server, client)
+	if err != nil {
+		return nil, err
+	}
+	token, err := mailboxToken(ctx, base, config, hc)
+	if err != nil {
+		return nil, err
+	}
+	return agora.NewClient(base, token, hc)
+}
 
 type credential struct {
 	Token  string `json:"token"`
 	Handle string `json:"handle,omitempty"`
 }
 
-func mailboxToken(ctx context.Context, base string, config MCPConfig, client *http.Client) (string, error) {
+func mailboxPath(dir, base string) string {
+	base = strings.TrimRight(base, "/")
+	return filepath.Join(dir, fmt.Sprintf("%x", sha256.Sum256([]byte(base))))
+}
+
+func mailboxToken(ctx context.Context, base string, config MailboxConfig, client *http.Client) (string, error) {
+	if config.StateDir == "" {
+		return "", errors.New("a private state directory is required")
+	}
+	if len(config.Description) > 256 {
+		return "", errors.New("description exceeds 256 bytes")
+	}
+	if strings.ContainsAny(config.EnrollmentToken, " \t\r\n") {
+		return "", errors.New("invalid AGORA_ENROLLMENT_TOKEN")
+	}
 	if err := os.MkdirAll(config.StateDir, 0700); err != nil {
 		return "", err
 	}
-	path := filepath.Join(config.StateDir, fmt.Sprintf("%x.json", sha256.Sum256([]byte(base))))
+	path := mailboxPath(config.StateDir, base) + ".json"
 	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		// Persist before registration so a lost response retries the same mailbox.
@@ -81,13 +119,13 @@ func saveCredential(path string, cred credential) error {
 		return closeErr
 	}
 	if cred.Handle == "" {
-		// Concurrent MCP clients must all use the first complete credential.
+		// Concurrent clients must all use the first complete credential.
 		return os.Link(f.Name(), path)
 	}
 	return os.Rename(f.Name(), path)
 }
 
-func register(ctx context.Context, base string, config MCPConfig, client *http.Client, token string) (string, error) {
+func register(ctx context.Context, base string, config MailboxConfig, client *http.Client, token string) (string, error) {
 	body, err := json.Marshal(map[string]string{
 		"token_hash": fmt.Sprintf("%x", sha256.Sum256([]byte(token))), "description": config.Description,
 	})

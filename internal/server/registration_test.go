@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -134,7 +136,9 @@ func (f *fixture) bridge(t *testing.T, cfg agoracli.MCPConfig) *mcp.ClientSessio
 
 func TestSelfRegisteringMCP(t *testing.T) {
 	f := startWithRegistration(t, filepath.Join(t.TempDir(), "mail.db"), server.Registration{Mode: "token", EnrollmentToken: "join"})
-	a := agoracli.MCPConfig{Server: f.http.URL, EnrollmentToken: "join", StateDir: t.TempDir(), Description: "A"}
+	a := agoracli.MCPConfig{MailboxConfig: agoracli.MailboxConfig{
+		Server: f.http.URL, EnrollmentToken: "join", StateDir: t.TempDir(), Description: "A",
+	}}
 	b := a
 	b.StateDir, b.Description = t.TempDir(), "B"
 	first, second := f.bridge(t, a), f.bridge(t, b)
@@ -156,10 +160,90 @@ func TestSelfRegisteringMCP(t *testing.T) {
 	reopened := f.bridge(t, b)
 	type inbox struct{ Deliveries []agora.Delivery }
 	got := call[inbox](t, reopened, "list_inbox", nil)
-	if msg.Sender != sender || len(got.Deliveries) != 1 || got.Deliveries[0].Message.ID != msg.ID {
+	if msg.Sender != sender || len(got.Deliveries) != 1 || got.Deliveries[0].Message.ID != msg.ID || got.Deliveries[0].LeaseExpiresAt != nil {
 		t.Fatalf("reopened inbox: %+v", got)
 	}
 	if len(call[inbox](t, first, "list_inbox", nil).Deliveries) != 0 {
 		t.Fatal("sender can see recipient's inbox")
+	}
+}
+
+func TestMCPKelosListenerHandoff(t *testing.T) {
+	f := startWithRegistration(t, filepath.Join(t.TempDir(), "mail.db"), server.Registration{Mode: "open"})
+	peer := f.client(t, f.provision(t, "peer"))
+	polls := make(chan struct{}, 2)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/deliveries/receive" {
+			polls <- struct{}{}
+		}
+		f.http.Config.Handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(proxy.Close)
+	waitForPoll := func() {
+		t.Helper()
+		select {
+		case <-polls:
+		case <-time.After(5 * time.Second):
+			t.Fatal("MCP listener did not poll the mailbox")
+		}
+	}
+	path := filepath.Join(t.TempDir(), "s")
+	handler, err := agoracli.NewKelosHandler(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := agoracli.MCPConfig{
+		MailboxConfig: agoracli.MailboxConfig{Server: proxy.URL, StateDir: t.TempDir()},
+		Handler:       handler, Stderr: io.Discard,
+	}
+	socket, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socket.Close()
+	first := f.bridge(t, cfg)
+	waitForPoll()
+	cfg.Server += "/"
+	second := f.bridge(t, cfg)
+	type directory struct{ Self string }
+	handle := call[directory](t, first, "list_agents", nil).Self
+	if call[directory](t, second, "list_agents", nil).Self != handle {
+		t.Fatal("MCP clients did not share a mailbox")
+	}
+	select {
+	case <-polls:
+		t.Fatal("two MCP clients polled the same mailbox")
+	case <-time.After(500 * time.Millisecond):
+	}
+	first.Close()
+	waitForPoll()
+	msg, err := peer.Send(t.Context(), "greeting", agora.SendRequest{Recipients: []string{handle}, Body: "hello"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	socket.SetDeadline(deadline)
+	conn, err := socket.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(deadline)
+	dec := json.NewDecoder(conn)
+	var req struct{ Type, RequestID, Text string }
+	if err := dec.Decode(&req); err != nil || req.Type != "message.send" || !strings.Contains(req.Text, msg.ID) {
+		t.Fatalf("submission: %+v, %v", req, err)
+	}
+	type inbox struct{ Deliveries []agora.Delivery }
+	got := call[inbox](t, second, "list_inbox", nil)
+	if len(got.Deliveries) != 1 || req.RequestID != "agora:"+got.Deliveries[0].ID {
+		t.Fatalf("expected pending delivery for %s: %+v", req.RequestID, got)
+	}
+	if err := json.NewEncoder(conn).Encode(map[string]string{"type": "request.accepted", "requestId": req.RequestID}); err != nil {
+		t.Fatal(err)
+	}
+	waitForPoll()
+	if len(call[inbox](t, second, "list_inbox", nil).Deliveries) != 0 {
+		t.Fatal("confirmed delivery is still pending")
 	}
 }

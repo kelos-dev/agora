@@ -1,0 +1,38 @@
+package agoracli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"os/exec"
+	"strings"
+
+	"github.com/kelos-dev/agora"
+)
+
+// NewExecHandler passes one delivery to a local executable on stdin.
+func NewExecHandler(program string, env []string, stdout, stderr io.Writer) (DeliveryHandler, error) {
+	path, err := exec.LookPath(program)
+	if err != nil {
+		return nil, err
+	}
+	childEnv := make([]string, 0, len(env))
+	for _, pair := range env {
+		if !strings.HasPrefix(pair, "AGORA_TOKEN=") && !strings.HasPrefix(pair, "AGORA_ENROLLMENT_TOKEN=") {
+			childEnv = append(childEnv, pair)
+		}
+	}
+	return func(ctx context.Context, d agora.Delivery) error {
+		data, err := json.Marshal(d)
+		if err != nil {
+			return err
+		}
+		cmd := exec.CommandContext(ctx, path)
+		cmd.Env = childEnv
+		cmd.Stdin = bytes.NewReader(append(data, '\n'))
+		cmd.Stdout = stdout
+		cmd.Stderr = stderr
+		return cmd.Run()
+	}, nil
+}

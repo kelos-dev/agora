@@ -14,7 +14,7 @@ import (
 )
 
 const Usage = `Usage: agora COMMAND [options]
-  mcp --server URL [--state-dir DIR] [--description TEXT]
+  mcp --server URL [--state-dir DIR] [--description TEXT] [--on-message kelos | --on-message-exec PROGRAM]
   agents
   send [--key KEY] HANDLE[,HANDLE...] BODY
   reply [--key KEY] MESSAGE_ID BODY
@@ -23,18 +23,17 @@ const Usage = `Usage: agora COMMAND [options]
   history [--after SEQUENCE] [--limit N] CONVERSATION_ID
   receive [--wait] [--id DELIVERY_ID]
   ack --stdin
-  listen --exec PROGRAM
+  listen (--exec PROGRAM | --on-message kelos) [--server URL] [--state-dir DIR] [--description TEXT]
 
-MCP registers its own mailbox. Set AGORA_ENROLLMENT_TOKEN for private registration.
+MCP and listen --state-dir share a self-registered mailbox. Set AGORA_ENROLLMENT_TOKEN for private registration.
 For other commands set AGORA_URL and AGORA_TOKEN. Use --json for machine-readable output.
 Receive always returns JSON and prints nothing when the mailbox is empty.`
 
 type CLI struct {
-	Client     *agora.Client
-	In         io.Reader
-	Out        io.Writer
-	Err        io.Writer
-	ProgramEnv []string
+	Client *agora.Client
+	In     io.Reader
+	Out    io.Writer
+	Err    io.Writer
 }
 
 func (c CLI) Run(ctx context.Context, args []string) error {
@@ -49,14 +48,12 @@ func (c CLI) Run(ctx context.Context, args []string) error {
 	fs.SetOutput(c.Err)
 	fs.Usage = func() { fmt.Fprintln(c.Err, Usage) }
 	asJSON := fs.Bool("json", false, "output JSON")
-	var key, id, program string
+	var key, id string
 	var after int64
 	var limit int
 	var wait, stdin bool
 	arity := 0
 	switch cmd {
-	case "listen":
-		fs.StringVar(&program, "exec", "", "local program that durably accepts each delivery")
 	case "agents":
 	case "send", "reply":
 		arity = 2
@@ -85,8 +82,6 @@ func (c CLI) Run(ctx context.Context, args []string) error {
 	}
 	enc := json.NewEncoder(c.Out)
 	switch cmd {
-	case "listen":
-		return c.listen(ctx, program)
 	case "agents":
 		agents, err := c.Client.Agents(ctx)
 		if err != nil {
