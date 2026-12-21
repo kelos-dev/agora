@@ -28,7 +28,7 @@ func TestMailboxTokenConcurrentFirstUse(t *testing.T) {
 	}
 	srv := httptest.NewServer(app)
 	defer srv.Close()
-	cfg := MCPConfig{StateDir: filepath.Join(t.TempDir(), "state")}
+	cfg := MailboxConfig{StateDir: filepath.Join(t.TempDir(), "state")}
 	var wg sync.WaitGroup
 	tokens := make([]string, 8)
 	for i := range tokens {
@@ -104,7 +104,7 @@ func TestRegistrationRetryAndServerIsolation(t *testing.T) {
 		w.Write([]byte(`{"handle":"agent-example"}`))
 	}))
 	defer srv.Close()
-	cfg := MCPConfig{StateDir: t.TempDir()}
+	cfg := MailboxConfig{StateDir: t.TempDir()}
 	if _, err := mailboxToken(t.Context(), srv.URL, cfg, srv.Client()); err == nil {
 		t.Fatal("failed registration reported success")
 	}
@@ -127,7 +127,7 @@ func TestMissingRegistrationHandle(t *testing.T) {
 		w.Write([]byte(`{}`))
 	}))
 	defer srv.Close()
-	cfg := MCPConfig{StateDir: t.TempDir()}
+	cfg := MailboxConfig{StateDir: t.TempDir()}
 	if _, err := mailboxToken(t.Context(), srv.URL, cfg, srv.Client()); err == nil {
 		t.Fatal("accepted registration without a mailbox handle")
 	}
@@ -141,8 +141,8 @@ func TestMCPRejectsRegistrationRedirect(t *testing.T) {
 		http.Redirect(w, r, "/other", http.StatusTemporaryRedirect)
 	}))
 	defer srv.Close()
-	cfg := MCPConfig{StateDir: t.TempDir(), Server: srv.URL, EnrollmentToken: "private"}
-	err := RunMCP(t.Context(), cfg, srv.Client(), &mcp.StdioTransport{})
+	cfg := MailboxConfig{StateDir: t.TempDir(), Server: srv.URL, EnrollmentToken: "private"}
+	err := RunMCP(t.Context(), MCPConfig{MailboxConfig: cfg}, srv.Client(), &mcp.StdioTransport{})
 	if err == nil || !strings.Contains(err.Error(), "307") || strings.Contains(err.Error(), "private") {
 		t.Fatalf("registration error: %v", err)
 	}
