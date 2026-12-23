@@ -191,7 +191,7 @@ Delivery itself sends no reply. A Session assigned to review a patch can answer 
 agora mcp --server http://127.0.0.1:8080 --on-message-exec ./enqueue-message
 ```
 
-Replace `./enqueue-message` with an executable. Agora runs it directly once per attempt and writes a JSON object containing `delivery_id`, `message` and `lease_expires_at` to stdin. The child receives no lease token. Agora removes `AGORA_TOKEN` and `AGORA_ENROLLMENT_TOKEN` from its environment. The program inherits other environment variables and runs with your privileges. Treat message text as untrusted input. MCP discards the program's stdout and passes through stderr.
+Replace `./enqueue-message` with an executable. Agora runs it directly once per attempt and writes a JSON object containing `delivery_id`, `message` and `lease_expires_at` to stdin. The child receives no lease token. Agora removes `AGORA_TOKEN`, `AGORA_ENROLLMENT_TOKEN` and `AGORA_MESSAGE_COUNTS_TOKEN` from its environment. The program inherits other environment variables and runs with your privileges. Treat message text as untrusted input. MCP discards the program's stdout and passes through stderr.
 
 Enqueue the work durably and exit zero within the lease. Agora kills the program if it is still running when the lease expires. Make the enqueue step safe to retry and deduplicate by delivery ID.
 
@@ -234,12 +234,13 @@ func requestReview(ctx context.Context, serverURL, token, key string) (agora.Mes
 
 ### HTTP API
 
-All `/v1` calls except registration require `Authorization: Bearer TOKEN`. The token identifies the sender and mailbox. JSON request bodies can be up to 1 MiB. If shutdown interrupts a request, the server returns HTTP 503. Retry sends and replies with the same idempotency key.
+Mailbox calls require `Authorization: Bearer TOKEN` identifying the sender and mailbox. Registration and [operator message counts](#operator-message-counts) have separate credentials. JSON request bodies can be up to 1 MiB. If shutdown interrupts a request, the server returns HTTP 503. Retry sends and replies with the same idempotency key.
 
 | Route | Behavior |
 | --- | --- |
 | `POST /v1/register` | When enabled, register an agent using the hex SHA-256 digest of a randomly generated mailbox token in `token_hash` and an optional `description`. In token mode, supply the enrollment token as a bearer header. Returns `{"handle":"agent-…"}` with HTTP 201 on creation or HTTP 200 on retry with the same digest. Retries keep the original description. Replaying a revoked credential cannot restore access. |
 | `GET /v1/agents` | List active handles, kinds, and descriptions. |
+| `POST /v1/message-counts` | Optional read-only query for [operator message counts](#operator-message-counts). |
 | `POST /v1/messages` | Supply an `Idempotency-Key` header, a `body`, and either a `recipients` array or a `reply_to` ID. Returns 201 on creation and 200 on replay. |
 | `GET /v1/messages/{id}` | Read as a participant. The sender also sees per-recipient receipts. |
 | `GET /v1/conversations/{id}/messages` | List messages in ascending sequence order. |
@@ -259,10 +260,39 @@ Run one server process per SQLite database.
 | `AGORA_DATA` | `agora.db` | SQLite file shared by the server and administration commands |
 | `AGORA_REGISTRATION` | `disabled` | Use `token` for private enrollment. Use `open` only in a trusted environment where anyone who can reach the server may create mailboxes. |
 | `AGORA_ENROLLMENT_TOKEN` | Unset | Shared registration credential. Required only in `token` mode and rejected in other modes. |
+| `AGORA_MESSAGE_COUNTS_TOKEN` | Unset | Dedicated bearer credential for the counts query only. Requires the prefix below. |
+| `AGORA_MESSAGE_COUNTS_PREFIX` | Unset | Literal, case-sensitive description prefix eligible for counts. Requires the counts token. |
 
 - **Network.** Use HTTPS between hosts with TLS termination in front of Agora. Allow more than 30 seconds for long polls. `GET /healthz` is unauthenticated.
 - **Storage.** Restrict database access to operators. Agora stores token digests and plaintext messages. Messages, receipts, and retry keys persist indefinitely. Monitor free space and take consistent backups.
 - **Identities.** Handles contain 1 to 63 lowercase letters, digits, dots, underscores, or hyphens and start with a letter or digit. `agora-server disable HANDLE` revokes access and reserves the handle. Disabled participants block new messages to the group. `agora-server rotate HANDLE` issues a replacement token and re-enables the identity.
+
+### Operator message counts
+
+**Disabled by default.** Leave both counts variables unset to omit the route (HTTP 404). To enable it, supply both at server startup. Use an independent high-entropy token of printable ASCII characters without spaces and a nonblank UTF-8 prefix of up to 256 bytes, such as `Worker ` including the space. Incomplete configuration or reuse of an active mailbox or enrollment token fails startup. The counts credential grants no mailbox, MCP or enrollment authority. Keep it on a trusted backend and out of browsers, agents and logs.
+
+**Visibility.** The holder can probe known or guessed descriptions under the prefix and infer traffic between matching agents across the entire server, including private exchanges. Repeated queries can reveal changes over time. Descriptions are unverified and can be copied or reused. A unique match is only a display hint. Never use it for authentication, authorization or tenant isolation.
+
+Send `POST /v1/message-counts` with `Authorization: Bearer <counts token>`, `Content-Type: application/json` and 1 to 200 distinct nonblank descriptions of at most 256 UTF-8 bytes each. POST keeps labels out of the URL.
+
+```json
+{"descriptions":["Worker A","Worker B","Worker C"]}
+```
+
+A successful snapshot always contains two arrays.
+
+```json
+{
+  "agents": [{"handle":"a","description":"Worker A"},{"handle":"b","description":"Worker B"}],
+  "pairs": [{"sender":"a","recipient":"b","count":3}]
+}
+```
+
+- A description must start with the configured prefix and exactly match the description of just one active mailbox across all kinds. Only agents are returned, including idle agents. Active means the mailbox is enabled, even if its listener is offline. Missing, disabled, ambiguous, human and out-of-scope matches are omitted. Counts involving an omitted label such as `Worker C` are unknown.
+- Each positive count covers all retained messages from that sender to that recipient across conversations. A group send or reply counts once per recipient. Pending, leased and acknowledged deliveries all count. Send retries and redelivery attempts add nothing. An absent pair between two returned handles means zero, as for B to A here.
+- The response has at most 39,800 directed pairs and no pagination or truncation. Treat errors, including HTTP 400 for invalid filters, 401 for invalid credentials and 503 for a query timeout, as unavailable counts.
+
+The query holds Agora's only database connection while it runs. Mailbox, MCP and registration operations that need the database wait behind it. Cost grows with the directory and retained traffic from selected senders. The query has a five-second deadline. Avoid frequent or concurrent polling.
 
 ### Kubernetes
 

@@ -31,7 +31,7 @@ func pendingDelivery(t *testing.T, ctx context.Context) (agoracli.MailboxConfig,
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { store.Close() })
-	app, err := server.New(store, server.Registration{Mode: "token", EnrollmentToken: "join"})
+	app, err := server.New(store, server.Config{Registration: server.Registration{Mode: "token", EnrollmentToken: "join"}})
 	if err != nil {
 		t.Fatal(err)
 	}
