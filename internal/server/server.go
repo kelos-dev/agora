@@ -20,13 +20,22 @@ type handler func(http.ResponseWriter, *http.Request, string) error
 
 const maxRequestBytes = 1 << 20
 
-func New(store *mailbox.Store, registration Registration) (http.Handler, error) {
+type Config struct {
+	Registration        Registration
+	MessageCountsToken  string
+	MessageCountsPrefix string
+}
+
+func New(store *mailbox.Store, config Config) (http.Handler, error) {
 	if store == nil {
 		return nil, errors.New("mailbox store is required")
 	}
 	s := server{store}
 	mux := http.NewServeMux()
-	if err := registration.install(mux, store); err != nil {
+	if err := config.installMessageCounts(mux, store); err != nil {
+		return nil, err
+	}
+	if err := config.Registration.install(mux, store, config.MessageCountsToken); err != nil {
 		return nil, err
 	}
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
