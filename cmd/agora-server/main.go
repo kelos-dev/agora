@@ -33,6 +33,8 @@ func main() {
 			EnrollmentToken: os.Getenv("AGORA_ENROLLMENT_TOKEN"),
 		},
 		KelosProvisioningToken: os.Getenv("AGORA_KELOS_PROVISIONING_TOKEN"),
+		MessageCountsToken:     os.Getenv("AGORA_MESSAGE_COUNTS_TOKEN"),
+		MessageCountsNamespace: os.Getenv("AGORA_MESSAGE_COUNTS_NAMESPACE"),
 	}
 	if err := run(path, addr, config, os.Args[1:]); err != nil {
 		slog.Error("Agora failed", "error", err)

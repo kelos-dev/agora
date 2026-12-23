@@ -23,6 +23,8 @@ const maxRequestBytes = 1 << 20
 type Config struct {
 	Registration           Registration
 	KelosProvisioningToken string
+	MessageCountsToken     string
+	MessageCountsNamespace string
 }
 
 func New(store *mailbox.Store, config Config) (http.Handler, error) {
@@ -34,7 +36,10 @@ func New(store *mailbox.Store, config Config) (http.Handler, error) {
 	if err := config.installKelos(mux, store); err != nil {
 		return nil, err
 	}
-	if err := config.Registration.install(mux, store, config.KelosProvisioningToken); err != nil {
+	if err := config.installMessageCounts(mux, store); err != nil {
+		return nil, err
+	}
+	if err := config.installRegistration(mux, store); err != nil {
 		return nil, err
 	}
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })

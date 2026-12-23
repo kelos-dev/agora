@@ -36,11 +36,10 @@ func (c Config) installKelos(mux *http.ServeMux, store *mailbox.Store) error {
 		return err
 	}
 
-	provisioningHash := sha256.Sum256([]byte(token))
 	enrollmentHash := sha256.Sum256([]byte(c.Registration.EnrollmentToken))
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
+		if !matchesBearer(r, token) {
 			fail(w, r, mailbox.ErrUnauthorized)
 			return
 		}
@@ -74,7 +73,7 @@ func (c Config) installKelos(mux *http.ServeMux, store *mailbox.Store) error {
 		}
 		hash, err := hex.DecodeString(req.TokenHash)
 		if err != nil || len(hash) != sha256.Size || strings.ToLower(req.TokenHash) != req.TokenHash ||
-			subtle.ConstantTimeCompare(hash, provisioningHash[:]) == 1 || subtle.ConstantTimeCompare(hash, enrollmentHash[:]) == 1 {
+			c.reservedMailboxHash(hash) || subtle.ConstantTimeCompare(hash, enrollmentHash[:]) == 1 {
 			fail(w, r, mailbox.ErrInvalid)
 			return
 		}
