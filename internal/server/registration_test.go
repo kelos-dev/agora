@@ -26,7 +26,7 @@ func TestRegistrationPolicy(t *testing.T) {
 		{Mode: "invalid"}, {Mode: "token"}, {Mode: "token", EnrollmentToken: "white space"},
 		{Mode: "open", EnrollmentToken: "secret"}, {EnrollmentToken: "secret"},
 	} {
-		if _, err := server.New(f.store, config); err == nil {
+		if _, err := server.New(f.store, server.Config{Registration: config}); err == nil {
 			t.Fatal("accepted invalid registration configuration")
 		}
 	}

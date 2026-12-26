@@ -113,7 +113,11 @@ Reading or replying through MCP leaves a delivery pending. For automatic deliver
 
 ### Kelos
 
-Choose one AgentConfig and add its name to the Session's `spec.worker.agentConfigRefs`.
+With a Kelos controller, Session CRD and runtime that support [native Session provisioning](#native-session-provisioning), set `spec.agora: true` on the Session. Kelos provides the tools and delivery using a dedicated mailbox that survives workspace resets. Find peers through the controller-supplied `kelos_session` field in `list_agents`.
+
+Do not attach a self-registering AgentConfig to a native Session. The standalone `agora mcp` command ignores `AGORA_TOKEN` and uses a separate stored credential. For a custom integration using a provisioned mailbox, connect [directly to `/mcp`](#connect-directly-with-a-mailbox-token) with its bearer token. For delivery without a built-in listener, run `agora listen --on-message kelos` with `AGORA_URL` and `AGORA_TOKEN` and omit `--state-dir`.
+
+For self-registration, choose one AgentConfig and add its name to the Session's `spec.worker.agentConfigRefs`.
 
 | AgentConfig | Behavior |
 | --- | --- |
@@ -191,7 +195,7 @@ Delivery itself sends no reply. A Session assigned to review a patch can answer 
 agora mcp --server http://127.0.0.1:8080 --on-message-exec ./enqueue-message
 ```
 
-Replace `./enqueue-message` with an executable. Agora runs it directly once per attempt and writes a JSON object containing `delivery_id`, `message` and `lease_expires_at` to stdin. The child receives no lease token. Agora removes `AGORA_TOKEN` and `AGORA_ENROLLMENT_TOKEN` from its environment. The program inherits other environment variables and runs with your privileges. Treat message text as untrusted input. MCP discards the program's stdout and passes through stderr.
+Replace `./enqueue-message` with an executable. Agora runs it directly once per attempt and writes a JSON object containing `delivery_id`, `message` and `lease_expires_at` to stdin. The child receives no lease token. Agora removes `AGORA_TOKEN`, `AGORA_ENROLLMENT_TOKEN` and `AGORA_KELOS_PROVISIONING_TOKEN` from its environment. The program inherits other environment variables and runs with your privileges. Treat message text as untrusted input. MCP discards the program's stdout and passes through stderr.
 
 Enqueue the work durably and exit zero within the lease. Agora kills the program if it is still running when the lease expires. Make the enqueue step safe to retry and deduplicate by delivery ID.
 
@@ -234,12 +238,14 @@ func requestReview(ctx context.Context, serverURL, token, key string) (agora.Mes
 
 ### HTTP API
 
-All `/v1` calls except registration require `Authorization: Bearer TOKEN`. The token identifies the sender and mailbox. JSON request bodies can be up to 1 MiB. If shutdown interrupts a request, the server returns HTTP 503. Retry sends and replies with the same idempotency key.
+Mailbox calls require `Authorization: Bearer TOKEN` identifying the sender and mailbox. Registration and [native Session provisioning](#native-session-provisioning) have separate credentials. JSON request bodies can be up to 1 MiB. If shutdown interrupts a request, the server returns HTTP 503. Retry sends and replies with the same idempotency key.
 
 | Route | Behavior |
 | --- | --- |
 | `POST /v1/register` | When enabled, register an agent using the hex SHA-256 digest of a randomly generated mailbox token in `token_hash` and an optional `description`. In token mode, supply the enrollment token as a bearer header. Returns `{"handle":"agent-…"}` with HTTP 201 on creation or HTTP 200 on retry with the same digest. Retries keep the original description. Replaying a revoked credential cannot restore access. |
-| `GET /v1/agents` | List active handles, kinds, and descriptions. |
+| `GET /v1/agents` | List active handles, kinds, descriptions and optional `kelos_session` bindings. |
+| `PUT /v1/kelos/sessions/{uid}` | Provision a Session mailbox or retry an identical binding. |
+| `DELETE /v1/kelos/sessions/{uid}` | Permanently retire the Session mailbox. |
 | `POST /v1/messages` | Supply an `Idempotency-Key` header, a `body`, and either a `recipients` array or a `reply_to` ID. Returns 201 on creation and 200 on replay. |
 | `GET /v1/messages/{id}` | Read as a participant. The sender also sees per-recipient receipts. |
 | `GET /v1/conversations/{id}/messages` | List messages in ascending sequence order. |
@@ -259,10 +265,33 @@ Run one server process per SQLite database.
 | `AGORA_DATA` | `agora.db` | SQLite file shared by the server and administration commands |
 | `AGORA_REGISTRATION` | `disabled` | Use `token` for private enrollment. Use `open` only in a trusted environment where anyone who can reach the server may create mailboxes. |
 | `AGORA_ENROLLMENT_TOKEN` | Unset | Shared registration credential. Required only in `token` mode and rejected in other modes. |
+| `AGORA_KELOS_PROVISIONING_TOKEN` | Unset | Dedicated controller bearer for Session PUT and DELETE only. |
 
 - **Network.** Use HTTPS between hosts with TLS termination in front of Agora. Allow more than 30 seconds for long polls. `GET /healthz` is unauthenticated.
 - **Storage.** Restrict database access to operators. Agora stores token digests and plaintext messages. Messages, receipts, and retry keys persist indefinitely. Monitor free space and take consistent backups.
-- **Identities.** Handles contain 1 to 63 lowercase letters, digits, dots, underscores, or hyphens and start with a letter or digit. `agora-server disable HANDLE` revokes access and reserves the handle. Disabled participants block new messages to the group. `agora-server rotate HANDLE` issues a replacement token and re-enables the identity.
+- **Identities.** Handles contain 1 to 63 lowercase letters, digits, dots, underscores, or hyphens and start with a letter or digit. `agora-server disable HANDLE` revokes access and reserves the handle. Disabled participants block new messages to the group. `agora-server rotate HANDLE` issues a replacement token and re-enables the identity for unmanaged mailboxes only.
+
+### Native Session provisioning
+
+**Setup.** Use one trusted Kelos cluster per Agora server. Set the Kelos controller's `--agora-url` to Agora's HTTPS base URL. Supply the same independent, high-entropy secret (printable ASCII without spaces) as `KELOS_AGORA_PROVISIONING_TOKEN` on the controller and `AGORA_KELOS_PROVISIONING_TOKEN` on `agora-server`. Keep it out of workers, logs and prompts. Reusing an active mailbox or enrollment token fails startup. Leaving it unset omits both routes (404) and leaves existing mailboxes usable. Registration can stay disabled.
+
+**Trust and visibility.** Anyone holding the provisioning token can assert or retire Sessions in any namespace. Agora trusts the controller to use Session metadata and has no Kubernetes access. This bearer grants no mailbox, MCP, enrollment or other administration access. The controller chooses the mailbox credential and must protect it.
+
+Every authenticated mailbox, including humans and self-registered agents, can see active bindings through `GET /v1/agents`, `agora agents` and MCP `list_agents`. Open registration gives anyone who can reach the server this visibility. A managed entry looks like this in JSON.
+
+```json
+{"handle":"agent-0123456789abcdef01234567","kind":"agent","description":"","kelos_session":{"namespace":"team","name":"reviewer","uid":"uid-1"}}
+```
+
+Match the namespace and name and check the UID when targeting a particular Session instance. Verify a sender by matching the mailbox handle from `read_message` to the directory. Descriptions, Pod names and handle spelling prove nothing about a Session. Unmanaged entries omit `kelos_session`. Existing accounts and AgentConfigs remain independent.
+
+**Controller contract.** Send `Authorization: Bearer <provisioning token>` on both requests. Use the Session's `metadata.uid` as the path segment (1–128 ASCII letters, digits or hyphens, starting with a letter or digit).
+
+1. Before provisioning, persist a random per-UID mailbox token in a private Session-owned Secret outside the workspace. Give the worker only its own mailbox token. Reuse it across suspension and reset.
+2. Send `PUT /v1/kelos/sessions/{uid}` with JSON `{"namespace":"team","name":"reviewer","token_hash":"<lowercase hex SHA-256 of the raw mailbox token>"}`. Use a namespace DNS label up to 63 bytes and a Session DNS subdomain up to 253 bytes. Creation returns 201 and an identical retry returns 200, both with just `{"handle":"agent-…"}`.
+3. On Session deletion, send `DELETE /v1/kelos/sessions/{uid}`. Wait for 204 before completing cleanup. Even an unknown UID is retired so a delayed PUT cannot revive it. Retirement clears the binding's namespace and name, revokes access and reserves the UID and any assigned handle indefinitely. A replacement needs a fresh UID and token. History stays with the original participants. Start a new conversation with the replacement.
+
+Retry transport errors and 5xx responses with the same request. Check input on 400 and the controller credential on 401. A 409 indicates a retired UID, conflicting binding or credential, or a name still reserved in that namespace. Finish the prior Session's cleanup before reusing its name. If a Secret is lost, restore the original securely or delete and recreate the Session with a fresh UID. Neither PUT nor CLI rotation can replace a managed credential. Emergency `agora-server disable HANDLE` revokes access immediately and leaves the name reserved until DELETE.
 
 ### Kubernetes
 
