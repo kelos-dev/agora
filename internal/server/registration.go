@@ -18,7 +18,7 @@ type Registration struct {
 	EnrollmentToken string
 }
 
-func (reg Registration) install(mux *http.ServeMux, store *mailbox.Store) error {
+func (reg Registration) install(mux *http.ServeMux, store *mailbox.Store, provisioningToken string) error {
 	switch reg.Mode {
 	case "", "disabled":
 		if reg.EnrollmentToken != "" {
@@ -37,8 +37,13 @@ func (reg Registration) install(mux *http.ServeMux, store *mailbox.Store) error 
 		return errors.New("AGORA_REGISTRATION must be disabled, open or token")
 	}
 
+	provisioningHash := sha256.Sum256([]byte(provisioningToken))
 	register := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
+		if provisioningToken != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+provisioningToken)) == 1 {
+			fail(w, r, mailbox.ErrUnauthorized)
+			return
+		}
 		if reg.Mode == "token" && subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+reg.EnrollmentToken)) != 1 {
 			fail(w, r, mailbox.ErrUnauthorized)
 			return
@@ -52,7 +57,8 @@ func (reg Registration) install(mux *http.ServeMux, store *mailbox.Store) error 
 			return
 		}
 		hash, err := hex.DecodeString(req.TokenHash)
-		if err != nil || len(hash) != sha256.Size || len(req.Description) > 256 {
+		if err != nil || len(hash) != sha256.Size || len(req.Description) > 256 ||
+			(provisioningToken != "" && subtle.ConstantTimeCompare(hash, provisioningHash[:]) == 1) {
 			fail(w, r, mailbox.ErrInvalid)
 			return
 		}

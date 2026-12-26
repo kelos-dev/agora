@@ -22,7 +22,7 @@ func TestMailboxTokenConcurrentFirstUse(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	app, err := server.New(store, server.Registration{Mode: "open"})
+	app, err := server.New(store, server.Config{Registration: server.Registration{Mode: "open"}})
 	if err != nil {
 		t.Fatal(err)
 	}

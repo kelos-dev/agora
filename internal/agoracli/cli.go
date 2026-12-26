@@ -91,7 +91,11 @@ func (c CLI) Run(ctx context.Context, args []string) error {
 			return enc.Encode(agents)
 		}
 		for _, a := range agents {
-			fmt.Fprintf(c.Out, "%s\t%s\t%q\n", a.Handle, a.Kind, a.Description)
+			fmt.Fprintf(c.Out, "%s\t%s\t%q", a.Handle, a.Kind, a.Description)
+			if session := a.KelosSession; session != nil {
+				fmt.Fprintf(c.Out, "\tkelos_session=%s/%s uid=%s", session.Namespace, session.Name, session.UID)
+			}
+			fmt.Fprintln(c.Out)
 		}
 	case "send", "reply":
 		req := agora.SendRequest{Body: fs.Arg(1)}
