@@ -5,9 +5,17 @@ import "time"
 
 // Agent is an addressable identity. Handles are permanent within a server.
 type Agent struct {
-	Handle      string `json:"handle"`
-	Kind        string `json:"kind"`
-	Description string `json:"description"`
+	Handle       string        `json:"handle"`
+	Kind         string        `json:"kind"`
+	Description  string        `json:"description"`
+	KelosSession *KelosSession `json:"kelos_session,omitempty"`
+}
+
+// KelosSession identifies a Session bound by the trusted Kelos controller.
+type KelosSession struct {
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
+	UID       string `json:"uid"`
 }
 
 // SendRequest starts a conversation with Recipients or replies to all participants of ReplyTo.

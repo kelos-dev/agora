@@ -34,7 +34,7 @@ func startWithRegistration(t *testing.T, path string, registration server.Regist
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler, err := server.New(store, registration)
+	handler, err := server.New(store, server.Config{Registration: registration})
 	if err != nil {
 		t.Fatal(err)
 	}

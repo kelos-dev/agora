@@ -19,7 +19,8 @@ func NewExecHandler(program string, env []string, stdout, stderr io.Writer) (Del
 	}
 	childEnv := make([]string, 0, len(env))
 	for _, pair := range env {
-		if !strings.HasPrefix(pair, "AGORA_TOKEN=") && !strings.HasPrefix(pair, "AGORA_ENROLLMENT_TOKEN=") {
+		key, _, _ := strings.Cut(pair, "=")
+		if key != "AGORA_TOKEN" && key != "AGORA_ENROLLMENT_TOKEN" && key != "AGORA_KELOS_PROVISIONING_TOKEN" {
 			childEnv = append(childEnv, pair)
 		}
 	}

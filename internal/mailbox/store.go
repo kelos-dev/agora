@@ -90,11 +90,15 @@ func (s *Store) Create(ctx context.Context, a agora.Agent) (string, error) {
 	return token, nil
 }
 
+func agentHandle(hash [sha256.Size]byte) string {
+	id := sha256.Sum256(hash[:])
+	return fmt.Sprintf("agent-%x", id[:12])
+}
+
 // Register uses the same handle on retry, even when the first response was
 // lost. A retry must never restore a revoked or rotated credential.
 func (s *Store) Register(ctx context.Context, hash [sha256.Size]byte, description string) (handle string, created bool, err error) {
-	id := sha256.Sum256(hash[:])
-	handle = fmt.Sprintf("agent-%x", id[:12])
+	handle = agentHandle(hash)
 	res, err := s.db.ExecContext(ctx, `INSERT INTO identities(handle,kind,description,token_hash)
 		VALUES (?, 'agent', ?, ?) ON CONFLICT DO NOTHING`, handle, description, hash[:])
 	if err != nil {
@@ -107,14 +111,15 @@ func (s *Store) Register(ctx context.Context, hash [sha256.Size]byte, descriptio
 	if n == 1 {
 		return handle, true, nil
 	}
-	err = s.db.QueryRowContext(ctx, "SELECT handle FROM identities WHERE handle=? AND token_hash=?", handle, hash[:]).Scan(&handle)
+	err = s.db.QueryRowContext(ctx, `SELECT handle FROM identities WHERE handle=? AND token_hash=?
+		AND NOT EXISTS (SELECT 1 FROM kelos_sessions WHERE handle=identities.handle)`, handle, hash[:]).Scan(&handle)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, ErrUnauthorized
 	}
 	return handle, false, err
 }
 
-// Rotate replaces a credential and enables the identity.
+// Rotate replaces a credential and enables the identity for unmanaged mailboxes.
 func (s *Store) Rotate(ctx context.Context, handle string) (string, error) {
 	token := rand.Text()
 	if err := s.setCredential(ctx, handle, digest(token)); err != nil {
@@ -128,11 +133,15 @@ func (s *Store) Disable(ctx context.Context, handle string) error {
 }
 
 func (s *Store) setCredential(ctx context.Context, handle string, hash []byte) error {
-	res, err := s.db.ExecContext(ctx, "UPDATE identities SET token_hash=? WHERE handle=?", hash, handle)
+	res, err := s.db.ExecContext(ctx, `UPDATE identities SET token_hash=? WHERE handle=?
+		AND (? IS NULL OR NOT EXISTS (SELECT 1 FROM kelos_sessions WHERE handle=identities.handle))`, hash, handle, hash)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
+		if hash != nil {
+			return fmt.Errorf("cannot rotate %q: %w or managed by Kelos", handle, ErrNotFound)
+		}
 		return ErrNotFound
 	}
 	return nil
@@ -148,7 +157,10 @@ func (s *Store) Authenticate(ctx context.Context, token string) (string, error) 
 }
 
 func (s *Store) Agents(ctx context.Context) ([]agora.Agent, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT handle,kind,description FROM identities WHERE token_hash IS NOT NULL ORDER BY handle")
+	rows, err := s.db.QueryContext(ctx, `SELECT handle,kind,description,
+		coalesce(namespace,''),coalesce(name,''),coalesce(uid,'')
+		FROM identities LEFT JOIN kelos_sessions USING(handle)
+		WHERE token_hash IS NOT NULL ORDER BY handle`)
 	if err != nil {
 		return nil, err
 	}
@@ -156,8 +168,12 @@ func (s *Store) Agents(ctx context.Context) ([]agora.Agent, error) {
 	out := []agora.Agent{}
 	for rows.Next() {
 		var a agora.Agent
-		if err := rows.Scan(&a.Handle, &a.Kind, &a.Description); err != nil {
+		var session agora.KelosSession
+		if err := rows.Scan(&a.Handle, &a.Kind, &a.Description, &session.Namespace, &session.Name, &session.UID); err != nil {
 			return nil, err
+		}
+		if session.UID != "" {
+			a.KelosSession = &session
 		}
 		out = append(out, a)
 	}

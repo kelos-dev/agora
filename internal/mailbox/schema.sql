@@ -5,6 +5,15 @@ CREATE TABLE IF NOT EXISTS identities (
     token_hash BLOB UNIQUE
 );
 
+-- Retirement clears the name but reserves the UID and any assigned handle.
+CREATE TABLE IF NOT EXISTS kelos_sessions (
+    uid TEXT PRIMARY KEY,
+    handle TEXT UNIQUE REFERENCES identities(handle),
+    namespace TEXT,
+    name TEXT,
+    UNIQUE (namespace, name)
+);
+
 CREATE TABLE IF NOT EXISTS participants (
     conversation TEXT NOT NULL,
     handle TEXT NOT NULL REFERENCES identities(handle),
