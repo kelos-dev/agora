@@ -195,7 +195,7 @@ Delivery itself sends no reply. A Session assigned to review a patch can answer 
 agora mcp --server http://127.0.0.1:8080 --on-message-exec ./enqueue-message
 ```
 
-Replace `./enqueue-message` with an executable. Agora runs it directly once per attempt and writes a JSON object containing `delivery_id`, `message` and `lease_expires_at` to stdin. The child receives no lease token. Agora removes `AGORA_TOKEN`, `AGORA_ENROLLMENT_TOKEN` and `AGORA_KELOS_PROVISIONING_TOKEN` from its environment. The program inherits other environment variables and runs with your privileges. Treat message text as untrusted input. MCP discards the program's stdout and passes through stderr.
+Replace `./enqueue-message` with an executable. Agora runs it directly once per attempt and writes a JSON object containing `delivery_id`, `message` and `lease_expires_at` to stdin. The child receives no lease token. Agora removes `AGORA_TOKEN`, `AGORA_ENROLLMENT_TOKEN`, `AGORA_KELOS_PROVISIONING_TOKEN` and `AGORA_MESSAGE_COUNTS_TOKEN` from its environment. The program inherits other environment variables and runs with your privileges. Treat message text as untrusted input. MCP discards the program's stdout and passes through stderr.
 
 Enqueue the work durably and exit zero within the lease. Agora kills the program if it is still running when the lease expires. Make the enqueue step safe to retry and deduplicate by delivery ID.
 
@@ -238,7 +238,7 @@ func requestReview(ctx context.Context, serverURL, token, key string) (agora.Mes
 
 ### HTTP API
 
-Mailbox calls require `Authorization: Bearer TOKEN` identifying the sender and mailbox. Registration and [native Session provisioning](#native-session-provisioning) have separate credentials. JSON request bodies can be up to 1 MiB. If shutdown interrupts a request, the server returns HTTP 503. Retry sends and replies with the same idempotency key.
+Mailbox calls require `Authorization: Bearer TOKEN` identifying the sender and mailbox. Registration, [native Session provisioning](#native-session-provisioning) and [Session message counts](#session-message-counts) have separate credentials. JSON request bodies can be up to 1 MiB. If shutdown interrupts a request, the server returns HTTP 503. Retry sends and replies with the same idempotency key.
 
 | Route | Behavior |
 | --- | --- |
@@ -246,6 +246,7 @@ Mailbox calls require `Authorization: Bearer TOKEN` identifying the sender and m
 | `GET /v1/agents` | List active handles, kinds, descriptions and optional `kelos_session` bindings. |
 | `PUT /v1/kelos/sessions/{uid}` | Provision a Session mailbox or retry an identical binding. |
 | `DELETE /v1/kelos/sessions/{uid}` | Permanently retire the Session mailbox. |
+| `POST /v1/kelos/message-counts` | Read [directed message counts](#session-message-counts) for specified Session UIDs. |
 | `POST /v1/messages` | Supply an `Idempotency-Key` header, a `body`, and either a `recipients` array or a `reply_to` ID. Returns 201 on creation and 200 on replay. |
 | `GET /v1/messages/{id}` | Read as a participant. The sender also sees per-recipient receipts. |
 | `GET /v1/conversations/{id}/messages` | List messages in ascending sequence order. |
@@ -266,6 +267,8 @@ Run one server process per SQLite database.
 | `AGORA_REGISTRATION` | `disabled` | Use `token` for private enrollment. Use `open` only in a trusted environment where anyone who can reach the server may create mailboxes. |
 | `AGORA_ENROLLMENT_TOKEN` | Unset | Shared registration credential. Required only in `token` mode and rejected in other modes. |
 | `AGORA_KELOS_PROVISIONING_TOKEN` | Unset | Dedicated controller bearer for Session PUT and DELETE only. |
+| `AGORA_MESSAGE_COUNTS_TOKEN` | Unset | Dedicated operator bearer for Session message counts only. |
+| `AGORA_MESSAGE_COUNTS_NAMESPACE` | Unset | The single Kelos namespace eligible for counts. |
 
 - **Network.** Use HTTPS between hosts with TLS termination in front of Agora. Allow more than 30 seconds for long polls. `GET /healthz` is unauthenticated.
 - **Storage.** Restrict database access to operators. Agora stores token digests and plaintext messages. Messages, receipts, and retry keys persist indefinitely. Monitor free space and take consistent backups.
@@ -292,6 +295,31 @@ Match the namespace and name and check the UID when targeting a particular Sessi
 3. On Session deletion, send `DELETE /v1/kelos/sessions/{uid}`. Wait for 204 before completing cleanup. Even an unknown UID is retired so a delayed PUT cannot revive it. Retirement clears the binding's namespace and name, revokes access and reserves the UID and any assigned handle indefinitely. A replacement needs a fresh UID and token. History stays with the original participants. Start a new conversation with the replacement.
 
 Retry transport errors and 5xx responses with the same request. Check input on 400 and the controller credential on 401. A 409 indicates a retired UID, conflicting binding or credential, or a name still reserved in that namespace. Finish the prior Session's cleanup before reusing its name. If a Secret is lost, restore the original securely or delete and recreate the Session with a fresh UID. Neither PUT nor CLI rotation can replace a managed credential. Emergency `agora-server disable HANDLE` revokes access immediately and leaves the name reserved until DELETE.
+
+### Session message counts
+
+**Disabled by default.** Leave both counts settings unset to omit the route (HTTP 404). To enable it, supply both at startup. Use a namespace DNS label of up to 63 bytes and an independent high-entropy bearer token (printable ASCII without spaces). Incomplete configuration and reuse of an active mailbox, enrollment or provisioning token fail startup. Keep the token in a trusted backend and out of workers, browsers and logs. It grants no mailbox, MCP, registration or provisioning authority.
+
+**Visibility.** The operator can probe known or guessed UIDs in the configured namespace and infer private traffic volumes between matching Sessions across conversations. Repeated snapshots can reveal changes over time. The endpoint has no list operation and returns only matching UIDs and positive directed counts.
+
+Send a read-only `POST /v1/kelos/message-counts` over HTTPS with `Authorization: Bearer <counts token>` and `Content-Type: application/json`. Supply the configured namespace and 1 to 200 distinct, case-sensitive Session UIDs using the [provisioning format](#native-session-provisioning).
+
+```json
+{"namespace":"team","uids":["uid-a","uid-b","uid-c"]}
+```
+
+A successful response always contains two arrays.
+
+```json
+{"uids":["uid-a","uid-b"],"pairs":[{"sender":"uid-a","recipient":"uid-b","count":3}]}
+```
+
+- Agora uses only local controller-provisioned bindings with enabled mailboxes, including idle Sessions. It makes no Kubernetes queries. Coverage depends on timely provisioning and retirement. Unmanaged mailboxes lack a verified Session lifecycle. Descriptions, handle spelling and Session claims cannot associate their history with a UID.
+- Unmatched, disabled, retired and out-of-namespace UIDs are omitted. Counts involving them are unknown, as for `uid-c`. Reusing a Session name never transfers history. A missing pair between two returned UIDs means zero, as for B to A here.
+- Each retained committed message counts once per recipient, including group sends and replies. Pending, leased and acknowledged deliveries all count. Send retries and redelivery attempts add nothing. There are no self pairs, truncation or pagination. At most 39,800 pairs can appear.
+- Treat failures as unavailable counts. Invalid filters return 400, invalid credentials 401 and a different requested namespace 403. An overlapping query or a query exceeding the five-second database deadline returns 503.
+
+The query holds Agora's only database connection while it runs. Other database operations wait. Cost grows with retained traffic from selected senders. Avoid frequent or concurrent polling.
 
 ### Kubernetes
 
